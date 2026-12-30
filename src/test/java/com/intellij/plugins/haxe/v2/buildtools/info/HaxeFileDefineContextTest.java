@@ -14,8 +14,10 @@ import com.intellij.plugins.haxe.v2.buildtools.HaxeBuildEventListener;
 import com.intellij.plugins.haxe.v2.buildtools.HaxeContainers;
 import com.intellij.plugins.haxe.v2.buildtools.libraries.HaxeLibraryDefinesStore;
 import com.intellij.plugins.haxe.v2.buildtools.settings.HaxeActiveBuildFileStore;
+import com.intellij.plugins.haxe.v2.buildtools.settings.HaxeEnvironmentStore;
 import com.intellij.plugins.haxe.v2.buildtools.settings.HaxeIdeOverridesStore;
 import com.intellij.plugins.haxe.v2.buildtools.settings.HaxeResolveContextStore;
+import com.intellij.plugins.haxe.v2.buildtools.settings.HaxeTargetSelectionStore;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
@@ -72,11 +74,20 @@ public class HaxeFileDefineContextTest extends HaxeCodeInsightFixtureTestCase {
     --interp
     """;
   private static final String LIB_GATED_SOURCE = """
-    #if somelib
-    class LibMain { static var somelib = true; }
+    #if somelib_extra
+    class LibMain { static var extra = true; }
     #else
-    class LibMain { static var somelib = false; }
+    class LibMain { static var extra = false; }
     #end
+    """;
+  private static final String OPENFL_PROJECT_SOURCE = """
+    <project>
+      <app main="Main" path="bin" file="Game"/>
+      <source path="src"/>
+      <haxelib name="openfl"/>
+      <haxelib name="swf"/>
+      <haxelib name="starling" version="2.8.0"/>
+    </project>
     """;
 
   /** The names of the files each invalidation re-lexed, in order. */
@@ -208,14 +219,68 @@ public class HaxeFileDefineContextTest extends HaxeCodeInsightFixtureTestCase {
     HaxeActiveBuildFileStore.getInstance(getProject()).setActiveFile(lib.getPath());
     VirtualFile libMain = myFixture.addFileToProject("src/LibMain.hx", LIB_GATED_SOURCE).getVirtualFile();
     myFixture.openFileInEditor(libMain);
-    assertFalse(branchLive(psiFile(libMain), "somelib = true"), "no library defines before the first sync");
+    assertFalse(branchLive(psiFile(libMain), "extra = true"), "what a library itself defines is unknown before the first sync");
 
     String containerId = HaxeContainers.containerIdFor(getProject(), lib);
-    HaxeLibraryDefinesStore.getInstance(getProject()).replaceAll(Map.of(containerId, Map.of("somelib", Map.of("somelib", "1.0.0"))));
+    HaxeLibraryDefinesStore.getInstance(getProject()).replaceAll(Map.of(containerId, Map.of("somelib", Map.of("somelib", "1.0.0", "somelib-extra", "1"))));
     HaxeBuildEventListener.publisher(getProject()).librariesSynced();
 
-    awaitInvalidationOf("LibMain.hx", "the sync recorded somelib=1.0.0: LibMain must be re-lexed");
-    awaitBranchLive(libMain, "somelib = true", "the somelib branch is live after the re-lex");
+    awaitInvalidationOf("LibMain.hx", "the sync recorded somelib-extra: LibMain must be re-lexed");
+    awaitBranchLive(libMain, "extra = true", "the somelib_extra branch is live after the re-lex");
+    Map<String, String> defines = HaxeDefineContextService.getInstance(getProject()).definesFor(lib);
+    assertNotNull(defines);
+    assertEquals("1.0.0", defines.get("somelib"), "the synced version replaces the declared library's plain flag");
+  }
+
+  @Test
+  @DisplayName("a declared library defines its name before any sync")
+  public void testADeclaredLibraryDefinesItsNameBeforeAnySync() {
+    VirtualFile build = myFixture.addFileToProject("libs.hxml", "-cp src\n-lib some-lib\n-lib pinned:2.1.0\n--interp\n").getVirtualFile();
+
+    Map<String, String> defines = HaxeDefineContextService.getInstance(getProject()).definesFor(build);
+
+    assertNotNull(defines);
+    assertEquals("1", defines.get("some_lib"));
+    assertEquals("2.1.0", defines.get("pinned"));
+  }
+
+  @Test
+  @DisplayName("an OpenFL build has its target and library defines before the tool evaluated it")
+  public void testAnOpenflBuildHasItsTargetAndLibraryDefinesBeforeTheToolEvaluatedIt() {
+    VirtualFile projectXml = myFixture.addFileToProject("project.xml", OPENFL_PROJECT_SOURCE).getVirtualFile();
+    HaxeTargetSelectionStore.getInstance(getProject()).setSelectedTargetId(projectXml, "Windows");
+
+    Map<String, String> defines = HaxeDefineContextService.getInstance(getProject()).definesFor(projectXml);
+
+    assertNotNull(defines);
+    for (String name : List.of("cpp", "sys", "openfl", "lime", "windows", "desktop", "native", "swf", "starling")) {
+      assertTrue(defines.containsKey(name), name);
+    }
+    assertEquals("2.8.0", defines.get("starling"));
+    assertFalse(defines.containsKey("flash"));
+  }
+
+  @Test
+  @DisplayName("the Build command's defines reach the build it names")
+  public void testTheBuildCommandsDefinesReachTheBuildItNames() {
+    VirtualFile web = myFixture.addFileToProject("web.hxml", WEB_HXML_SOURCE).getVirtualFile();
+    VirtualFile cpp = myFixture.addFileToProject("cpp.hxml", CPP_HXML_SOURCE).getVirtualFile();
+    VirtualFile cppMain = myFixture.addFileToProject("src/CppMain.hx", FOO_GATED_SOURCE.formatted("CppMain")).getVirtualFile();
+    myFixture.openFileInEditor(cppMain);
+    assertFalse(branchLive(psiFile(cppMain), "foo = true"), "no foo define yet");
+
+    String containerId = HaxeContainers.containerIdFor(getProject(), cpp);
+    HaxeEnvironmentStore.CompileCommand command = new HaxeEnvironmentStore.CompileCommand(cpp.getPath(), null, "-clean -Dfoo -D level=3");
+    HaxeEnvironmentStore.getInstance(getProject()).setCompileCommand(containerId, command);
+
+    awaitBranchLive(cppMain, "foo = true", "the Build command of cpp.hxml passes -Dfoo");
+    HaxeDefineContextService defineContext = HaxeDefineContextService.getInstance(getProject());
+    Map<String, String> cppDefines = defineContext.definesFor(cpp);
+    Map<String, String> webDefines = defineContext.definesFor(web);
+    assertNotNull(cppDefines);
+    assertNotNull(webDefines);
+    assertEquals("3", cppDefines.get("level"));
+    assertFalse(webDefines.containsKey("foo"), "the command does not build web.hxml");
   }
 
   @Test

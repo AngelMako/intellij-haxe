@@ -25,8 +25,10 @@ import com.intellij.plugins.haxe.model.type.*;
 import com.intellij.plugins.haxe.model.type.HaxeArgument;
 import com.intellij.plugins.haxe.util.HaxeAbstractForwardUtil;
 import com.intellij.plugins.haxe.util.HaxeDebugUtil;
+import com.intellij.plugins.haxe.util.HaxeMacroContextImports;
 import com.intellij.plugins.haxe.util.HaxeResolveUtil;
 import com.intellij.plugins.haxe.util.UsefulPsiTreeUtil;
+import com.intellij.plugins.haxe.v2.buildtools.context.HaxePackageRemaps;
 import com.intellij.psi.*;
 import com.intellij.psi.util.PsiTreeUtil;
 import com.intellij.util.containers.ArrayListSet;
@@ -36,12 +38,14 @@ import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 import static com.intellij.plugins.haxe.lang.psi.fakes.impl.HaxeFakeComponentStringCode.FAKE_PSI_KEY;
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceUtil.*;
 import static com.intellij.plugins.haxe.model.evaluator.HaxeCallExpressionEvaluatorCacheService.cachedHaxeCallExpressionEvaluation;
 import static com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluator.findObjectLiteralType;
 import static com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluatorHandlers.getArrayAccessTypeFromClass;
+import static com.intellij.plugins.haxe.model.evaluator.HaxeExpressionUsageUtil.isOpenTypeParameter;
 import static com.intellij.plugins.haxe.model.evaluator.callexpression.EnumValueMatchUtil.isInsidePatternMatcher;
 import static com.intellij.plugins.haxe.model.evaluator.callexpression.EnumValueMatchUtil.isPatternMatcher;
 import static com.intellij.plugins.haxe.model.evaluator.callexpression.HaxeCallExpressionUtil.createContextForConstructorCall;
@@ -61,6 +65,8 @@ import static com.intellij.plugins.haxe.lang.psi.HaxeResolver.MAX_DEBUG_MESSAGE_
 @CustomLog
 public final class HaxeResolveChecks {
 
+  private static final Pattern QUALIFIED_NAME = Pattern.compile("[a-zA-Z_]\\w*(\\s*\\.\\s*[a-zA-Z_]\\w*)*");
+
   private HaxeResolveChecks() {
   }
 
@@ -74,6 +80,9 @@ public final class HaxeResolveChecks {
     PsiElement parent = reference.getParent();
     if (fileModel != null) {
       List<PsiElement> matchesInImport = HaxeResolveUtil.searchInImports(fileModel, reference.getText());
+      if (matchesInImport.isEmpty() && HaxeMacroContextImports.isInMacroFunction(reference)) {
+        matchesInImport = HaxeResolveUtil.searchInMacroImports(fileModel, reference.getText());
+      }
       // Remove enumValues if we are resolving typeTag as typeTags should not be EnumValues
       // We also have to remove resolved fields as abstract enums is a thing
       if (isType) {
@@ -167,12 +176,14 @@ public final class HaxeResolveChecks {
   }
 
   private static @Nullable List<@NotNull PsiElement> checkQualifiedName(@NotNull HaxeReference reference) {
-    if (PsiNameHelper.getInstance(reference.getProject()).isQualifiedName(reference.getText())) {
-      List<HaxeModel> resolvedPackage =
-        HaxeProjectModel.fromElement(reference).resolve(new FullyQualifiedInfo(reference.getText()), reference.getResolveScope());
-      if (resolvedPackage != null && !resolvedPackage.isEmpty() && resolvedPackage.getFirst() instanceof HaxePackageModel) {
-        LogResolution(reference, "via project qualified name.");
-        return Collections.singletonList(resolvedPackage.getFirst().getBasePsi());
+    if (QUALIFIED_NAME.matcher(reference.getText()).matches()) {
+      List<HaxeModel> resolvedPackage = HaxeProjectModel.resolveWrittenAt(reference, new FullyQualifiedInfo(reference.getText()));
+      if (resolvedPackage != null && !resolvedPackage.isEmpty() && resolvedPackage.getFirst() instanceof HaxePackageModel packageModel) {
+        PsiElement packagePsi = packageModel.getBasePsi();
+        if (packagePsi != null) {
+          LogResolution(reference, "via project qualified name.");
+          return Collections.singletonList(packagePsi);
+        }
       }
     }
     return null;
@@ -199,6 +210,21 @@ public final class HaxeResolveChecks {
     return null;
   }
 
+  static List<? extends PsiElement> checkIsLocalVariable(@NotNull HaxeReference reference) {
+    if (!(reference instanceof HaxeReferenceExpression) || HaxeResolveUtil.getLeftReference(reference) != null) return null;
+    if (isInsidePatternMatcher(reference)) return null;
+    List<? extends PsiElement> found = checkByTreeWalk(reference);
+    if (found == null || found.size() != 1) return null;
+    PsiElement declaration = found.getFirst().getParent();
+    if (!(declaration instanceof HaxeLocalVarDeclaration) && !(declaration instanceof HaxeParameter)
+        && !(declaration instanceof HaxeValueIterator) && !(declaration instanceof HaxeIteratorkey) && !(declaration instanceof HaxeIteratorValue)) {
+      return null;
+    }
+    HaxeSwitchCase switchCase = PsiTreeUtil.getParentOfType(reference, HaxeSwitchCase.class);
+    if (switchCase != null && !PsiTreeUtil.isAncestor(switchCase, declaration, true)) return null;
+    return found;
+  }
+
   // Experimental
   // attempt at correctly resolve types that are not in import statements when valueExpressions
   // are used as parameters or assigned to other classes.
@@ -207,7 +233,9 @@ public final class HaxeResolveChecks {
     if (reference instanceof HaxeReferenceExpression referenceExpression) {
       PsiElement parent = reference.getParent();
       if (parent == null) return null;
+      if (HaxeResolveUtil.getLeftReference(referenceExpression) != null) return null;
       ResultHolder expectedType = findParentAssignType(referenceExpression);
+      if (expectedType != null && expectedType.isNullWrappedType()) expectedType = expectedType.tryUnwrapNullType();
       if (expectedType != null) {
         if (expectedType.getClassType() != null) {
           HaxeClass haxeClass = expectedType.getClassType().getHaxeClass();
@@ -278,6 +306,32 @@ public final class HaxeResolveChecks {
     return findParentAssignType(reference, false);
   }
 
+  private static boolean isOwnValue(@NotNull PsiElement element, @NotNull PsiElement parent) {
+    return switch (parent) {
+      case HaxeReferenceExpression ignored -> true;
+      case HaxeIterable ignored -> true;
+      case HaxeGuard ignored -> true;
+      case HaxeArrayAccessExpression ignored -> true;
+      case HaxeCompareExpression ignored -> true;
+      case HaxeLogicAndExpression ignored -> true;
+      case HaxeLogicOrExpression ignored -> true;
+      case HaxeTernaryExpression ternary -> ternary.getExpressionList().indexOf(element) == 0;
+      case HaxeSwitchStatement ignored -> element instanceof HaxeExpression;
+      default -> false;
+    };
+  }
+
+  private static @Nullable ResultHolder findExpectedReturnType(@NotNull HaxeFunctionLiteral functionLiteral, boolean isValueExpression) {
+    HaxeTypeTag typeTag = functionLiteral.getTypeTag();
+    if (typeTag != null) return HaxeTypeResolver.getTypeFromTypeTag(typeTag, functionLiteral);
+    return HaxeExpectedType.returnType(findParentAssignType(functionLiteral, isValueExpression));
+  }
+
+
+  private static int parameterPosition(@NotNull HaxeCallExpression call, int argumentIndex) {
+    return call.resolveIsStaticExtension() ? argumentIndex + 1 : argumentIndex;
+  }
+
   private static ResultHolder findParentAssignType(@NotNull PsiElement reference, boolean isValueExpression) {
     PsiElement parent = reference.getParent();
     if (parent == null) return null;
@@ -289,6 +343,14 @@ public final class HaxeResolveChecks {
     // no point walking all the way up to HaxeFile,  once we reach a type/module definition it should be safe to stop.
     if (parent instanceof HaxeMethodDeclaration || parent instanceof HaxeFieldDeclaration ){
       return null;
+    }
+    if (isOwnValue(reference, parent)) return null;
+    if (parent instanceof HaxeFunctionLiteral functionLiteral) {
+      return reference instanceof HaxeExpression ? findExpectedReturnType(functionLiteral, isValueExpression) : null;
+    }
+    if (parent instanceof HaxeReturnStatement
+        && PsiTreeUtil.getParentOfType(parent, HaxeFunctionLiteral.class, HaxeMethod.class) instanceof HaxeFunctionLiteral functionLiteral) {
+      return findExpectedReturnType(functionLiteral, isValueExpression);
     }
 
     // final psi types (the ones where we can get expected type from)
@@ -319,7 +381,7 @@ public final class HaxeResolveChecks {
 
               HaxeCallExpressionEvaluation evaluate = cachedHaxeCallExpressionEvaluation(method, callExpression);
               if(evaluate != null){
-                ResultHolder parameterType = evaluate.getParameterType(index);
+                ResultHolder parameterType = evaluate.getParameterType(parameterPosition(callExpression, index));
                 if(parameterType != null) return parameterType;
               }
 
@@ -389,7 +451,7 @@ public final class HaxeResolveChecks {
           if (evaluation != null) {
             Integer paramIndex = evaluation.getArgumentToParameterMapping().get(index);
             if (paramIndex != null) {
-              return evaluation.getParameterType(index);
+              return evaluation.getParameterType(paramIndex);
             }
           }
         }
@@ -409,11 +471,12 @@ public final class HaxeResolveChecks {
             if(index>-1) {
               HaxeCallExpressionEvaluation evaluate = cachedHaxeCallExpressionEvaluation(method, callExpression);
               if (evaluate != null && evaluate.isValid() && evaluate.isCompleted()) {
-                return evaluate.getParameterType(index);
+                return evaluate.getParameterType(parameterPosition(callExpression, index));
               }
             }
           }
         }
+        return null;
       }
     }
 
@@ -493,8 +556,8 @@ public final class HaxeResolveChecks {
   }
 
   private static @Nullable ResultHolder findTypeFromPatternMatchExpression(HaxeReferenceExpression referenceExpression) {
-    HaxeReference leftReference = HaxeResolveUtil.getLeftReference(referenceExpression);
-    if (leftReference instanceof HaxeReferenceExpression callieReference) {
+    HaxeReference callieReference = HaxeResolveUtil.getLeftReference(referenceExpression);
+    if (callieReference != null) {
       ResultHolder callieType = HaxeExpressionEvaluator.evaluate(callieReference).result;
       if (callieType != null && callieType.getType() instanceof SpecificHaxeClassReference classReference) {
         SpecificTypeReference resolvedType = classReference.fullyResolveTypeDefAndUnwrapNullTypeReference();
@@ -629,10 +692,10 @@ public final class HaxeResolveChecks {
       HaxeSwitchStatement switchStatement = PsiTreeUtil.getParentOfType(reference, HaxeSwitchStatement.class);
       if (switchStatement != null) {
         ResultHolder possibleType = HaxeSwitchSubjectTypeCache.subjectType(switchStatement);
-        if (possibleType != null && possibleType.isEnum() && possibleType.getClassType() != null) {
-          SpecificHaxeClassReference type = possibleType.getClassType();
+        if (possibleType != null && possibleType.getClassType() != null
+            && possibleType.getClassType().fullyResolveTypeDefAndUnwrapNullTypeReference() instanceof SpecificHaxeClassReference type) {
           HaxeClassModel classModel = type.getHaxeClassModel();
-          if(classModel!= null) {
+          if (classModel != null && classModel.isEnum()) {
             HaxeBaseMemberModel member = classModel.getMember(reference.getText(), null);
             if (member != null) return List.of(member.getNameOrBasePsi());
           }
@@ -641,6 +704,43 @@ public final class HaxeResolveChecks {
 
     }
     return null;
+  }
+
+  static List<? extends PsiElement> checkComparedEnum(HaxeReference reference) {
+    if (HaxeResolveUtil.getLeftReference(reference) != null) return null;
+    PsiElement operand = reference.getParent() instanceof HaxeCallExpression call && call.getExpression() == reference ? call : reference;
+    if (!(operand.getParent() instanceof HaxeBinaryExpression comparison)) return null;
+    if (!(comparison instanceof HaxeCompareExpression) && !(comparison instanceof HaxeCoalescingExpression)) return null;
+    List<HaxeExpression> operands = PsiTreeUtil.getChildrenOfTypeAsList(comparison, HaxeExpression.class);
+    if (operands.size() != 2 || operands.getLast() != operand) return null;
+    return findEnumMember(reference, HaxeExpressionEvaluator.evaluateFullyResolved(operands.getFirst()));
+  }
+
+  static List<? extends PsiElement> checkExpectedEnum(HaxeReference reference) {
+    if (!(reference instanceof HaxeReferenceExpression) || HaxeResolveUtil.getLeftReference(reference) != null) return null;
+    PsiElement value = reference.getParent() instanceof HaxeCallExpression call && call.getExpression() == reference ? call : reference;
+    ResultHolder expected = HaxeExpectedType.of(value);
+    return expected == null ? null : findEnumMember(reference, enumBehind(expected));
+  }
+
+  private static SpecificTypeReference enumBehind(@NotNull ResultHolder type) {
+    if (type.getEnumValueType() != null) return type.getEnumValueType().getEnumClass();
+    if (type.getClassType() != null
+        && type.getClassType().fullyResolveTypeDefAndUnwrapNullTypeReference() instanceof SpecificHaxeClassReference reference
+        && reference.getHaxeClassModel() instanceof HaxeAbstractClassModel wrapper
+        && !wrapper.isEnum()
+        && wrapper.getMethodsSelf(null).stream().noneMatch(HaxeMethodModel::isImplicitCastFrom)) {
+      List<SpecificTypeReference> sources = wrapper.getDirectCastFromTypes(reference.getGenericResolver());
+      if (sources.size() == 1) return sources.getFirst();
+    }
+    return type.getType();
+  }
+
+  static List<? extends PsiElement> checkIsStdPrefix(HaxeReference reference, String referenceText) {
+    if (!"std".equals(referenceText)) return null;
+    if (!(reference.getParent() instanceof HaxeReferenceExpression qualified) || qualified.getFirstChild() != reference) return null;
+    PsiElement rootPackage = HaxeProjectModel.fromElement(reference).getStdPackage().getBasePsi();
+    return rootPackage == null ? null : List.of(rootPackage);
   }
 
   // checks if we are attempting to  assign an enum type, this makes sure we chose the enum value and not competing class names
@@ -836,6 +936,12 @@ public final class HaxeResolveChecks {
         }
       }
 
+      if (referenceParent instanceof HaxeBitwiseExpression) {
+        ResultHolder matched = HaxePatternMatchedType.at(reference);
+        List<HaxeComponentName> member = matched == null ? null : findEnumMember(reference, matched.getType());
+        if (member != null) return member;
+      }
+
       if(referenceParent instanceof  HaxeSwitchCaseExpr || referenceParent instanceof HaxeSwitchCaseExprArray) {
         List<? extends PsiElement> psiElements = checkIsSwitchVar(reference);
         if(psiElements != null && !psiElements.isEmpty()) {
@@ -969,17 +1075,25 @@ public final class HaxeResolveChecks {
     return -1;
   }
 
+  private static boolean isEnumValue(@NotNull HaxeNamedComponent member) {
+    return member instanceof HaxeEnumValueDeclaration || member instanceof HaxePsiField && !member.isStatic();
+  }
+
   @Nullable
-  private static List<HaxeComponentName> findEnumMember(HaxeReference reference, SpecificTypeReference typeReference) {
+  private static List<HaxeComponentName> findEnumMember(HaxeReference reference, SpecificTypeReference type) {
+      SpecificTypeReference typeReference = type instanceof SpecificHaxeClassReference wrapped && (wrapped.isNullType() || wrapped.isTypeDef())
+                                            ? wrapped.fullyResolveTypeDefAndUnwrapNullTypeReference()
+                                            : type;
       if (typeReference instanceof  SpecificHaxeClassReference classReference) {
         HaxeClassModel classModel = classReference.getHaxeClassModel();
         if (classModel != null && classModel.isEnum()) {
           HaxeClass haxeClass = classReference.getHaxeClass();
           if (haxeClass != null) {
-            List<HaxeNamedComponent> members = haxeClass.findHaxeMemberByName(reference.getText(), null);
-            if (!members.isEmpty()) {
-              HaxeNamedComponent name = members.getFirst();
-              HaxeComponentName componentName = name.getComponentName();
+            Optional<HaxeNamedComponent> value = haxeClass.findHaxeMemberByName(reference.getText(), null).stream()
+              .filter(HaxeResolveChecks::isEnumValue)
+              .findFirst();
+            if (value.isPresent()) {
+              HaxeComponentName componentName = value.get().getComponentName();
               if (componentName != null) {
                 LogResolution(reference, "via enum member name.");
                 return List.of(componentName);
@@ -2030,7 +2144,7 @@ public final class HaxeResolveChecks {
               return result;
             }
           }
-        if (canBeQname(reference) && textCanBeRefOfClassOrModule(referenceText) ) {
+        if (canBeQname(reference) && textCanBeRefOfClassOrModule(referenceText) && !startsWithBrokenImport(reference)) {
           PsiElement item = resolveQualifiedReference(reference);
           if (item != null) {
             LogResolution(reference, "via simple chain against package or module.");
@@ -2340,7 +2454,7 @@ public final class HaxeResolveChecks {
     ResultHolder result = HaxeEvaluationTaint.computeOrTaint(extensionsMethodGuard, lefthandExpression, true, () -> {
       return HaxeExpressionEvaluator.evaluate(lefthandExpression, context, null).result;
     });
-    if(result== null || result.isUnknown()) {
+    if ((result == null || result.isUnknown()) && HaxeEvaluationTaint.insideGuardedComputation()) {
       // unknown receiver type makes this whole resolve attempt unreliable;
       // the taint keeps its outcome out of every cache
       HaxeEvaluationTaint.taint();
@@ -2438,7 +2552,13 @@ public final class HaxeResolveChecks {
       // Add the global usings to the top of the list (so they're checked last).
       HaxeProjectModel projectModel = HaxeProjectModel.fromElement(reference);
       HaxeStdPackageModel stdPackageModel = (HaxeStdPackageModel)projectModel.getStdPackage();
-      final List<HaxeUsingModel> usingModels = new ArrayList<>(stdPackageModel.getGlobalUsings());
+      final List<HaxeUsingModel> usingModels = new ArrayList<>();
+      if (isOpenTypeParameter(classType, reference)) {
+        HaxeEvaluationTaint.taint();
+      }
+      else {
+        usingModels.addAll(stdPackageModel.getGlobalUsings());
+      }
 
       HaxeResolveUtil.walkDirectoryImports(fileModel, (importModel) -> {
         usingModels.addAll(importModel.getUsingModels());
@@ -2652,9 +2772,20 @@ public final class HaxeResolveChecks {
     return haxeClass;
   }
 
+  private static boolean startsWithBrokenImport(HaxeReference reference) {
+    PsiElement first = reference;
+    while (first.getFirstChild() instanceof HaxeReferenceExpression left) first = left;
+    return HaxeResolveUtil.isNameOfBrokenImport(first);
+  }
+
   private static PsiElement resolveQualifiedReference(HaxeReference reference) {
     String qualifiedName = reference.getText();
+    String remappedName = HaxePackageRemaps.remap(qualifiedName, reference);
+    PsiElement remapped = remappedName.equals(qualifiedName) ? null : resolveQualifiedName(reference, remappedName);
+    return remapped != null ? remapped : resolveQualifiedName(reference, qualifiedName);
+  }
 
+  private static PsiElement resolveQualifiedName(HaxeReference reference, String qualifiedName) {
     final FullyQualifiedInfo qualifiedInfo = new FullyQualifiedInfo(qualifiedName);
     // if chain is longer than just to a member  we ignore it
     // ex. Package.MyClass.someVariable.SomeValueInVariableType
@@ -2670,7 +2801,7 @@ public final class HaxeResolveChecks {
         }
       }
       PsiElement psi = item.getBasePsi();
-      if (psi instanceof  PsiPackage) return psi;
+      if (psi instanceof PsiPackage || psi instanceof PsiDirectory) return psi;
       if(psi instanceof HaxeFile haxeFile) {
         HaxeModule module = haxeFile.getModule();
         if (module != null) {
@@ -2913,7 +3044,8 @@ public final class HaxeResolveChecks {
     HaxeFileModel fileModel = HaxeFileModel.fromElement(elementContext);
     if (fileModel != null) {
       HaxeStdPackageModel stdPackageModel = (HaxeStdPackageModel)HaxeProjectModel.fromElement(elementContext).getStdPackage();
-      final List<HaxeUsingModel> usingModels = new ArrayList<>(stdPackageModel.getGlobalUsings());
+      final List<HaxeUsingModel> usingModels = new ArrayList<>();
+      if (!isOpenTypeParameter(typeReference, reference)) usingModels.addAll(stdPackageModel.getGlobalUsings());
       usingModels.addAll(fileModel.getUsingModels());
 
       if(reference.getContainingFile() instanceof  HaxeFile haxeFile) {

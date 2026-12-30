@@ -14,12 +14,14 @@ import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.plugins.haxe.haxelib.HaxelibSemVer;
 import com.intellij.plugins.haxe.util.HaxeModuleVariants;
 import com.intellij.plugins.haxe.util.HaxeReadActions;
 import com.intellij.plugins.haxe.v2.buildsystem.*;
 import com.intellij.plugins.haxe.v2.buildsystem.HaxeBuildFileInfo.HaxeDefine;
 import com.intellij.plugins.haxe.v2.buildsystem.HaxeBuildFileInfo.HaxeLibDependency;
 import com.intellij.plugins.haxe.v2.buildtools.*;
+import com.intellij.plugins.haxe.v2.buildtools.context.HaxePackageRemaps;
 import com.intellij.plugins.haxe.v2.buildtools.context.HaxeResolveContext;
 import com.intellij.plugins.haxe.v2.buildtools.context.HaxeResolveContexts;
 import com.intellij.plugins.haxe.v2.buildtools.libraries.HaxeLibraryDefinesStore;
@@ -391,6 +393,7 @@ public final class HaxeDefineContextService implements Disposable, HaxeBuildSett
         HaxeDefineContextInvalidator.invalidateConditionalFilesOf(project, changed);
       }
     }
+    HaxePackageRemaps.getInstance(project).refresh();
   }
 
   /**
@@ -499,11 +502,23 @@ public final class HaxeDefineContextService implements Disposable, HaxeBuildSett
       String value = define.value() != null ? define.value() : FLAG_DEFINE_VALUE;
       defines.put(HaxeDefine.compilerName(define.name()), value);
     }
+    for (HaxeDefine define : HaxeBuildCommandDefines.of(project, file)) {
+      String value = define.value() != null ? define.value() : FLAG_DEFINE_VALUE;
+      defines.put(HaxeDefine.compilerName(define.name()), value);
+    }
+    putDeclaredLibraryDefines(defines, info);
     defines.putAll(libraryDefines(info, containerId));
     putCompilerIdentityDefines(defines, containerId);
     putHashlinkVersionDefine(defines, containerId);
     putCustomTargetDefines(defines, new HaxeBuildFile(file, type));
     return defines;
+  }
+
+  private static void putDeclaredLibraryDefines(@NotNull Map<String, String> defines, @NotNull HaxeBuildFileInfo info) {
+    for (HaxeLibDependency library : info.libraries()) {
+      String version = HaxelibSemVer.isReleaseVersion(library.version()) ? library.version() : FLAG_DEFINE_VALUE;
+      defines.putIfAbsent(HaxeDefine.compilerName(library.name()), version);
+    }
   }
 
   /**

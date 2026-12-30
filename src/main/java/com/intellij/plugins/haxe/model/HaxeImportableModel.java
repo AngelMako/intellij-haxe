@@ -19,15 +19,19 @@ package com.intellij.plugins.haxe.model;
 import com.intellij.openapi.util.RecursionGuard;
 import com.intellij.openapi.util.RecursionManager;
 import com.intellij.plugins.haxe.lang.psi.*;
+import com.intellij.openapi.vfs.VirtualFileManager;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiFile;
 import com.intellij.psi.util.CachedValueProvider;
 import com.intellij.psi.util.CachedValuesManager;
+import com.intellij.psi.util.PsiModificationTracker;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 
 import static com.intellij.plugins.haxe.util.HaxeResolveUtil.getReferenceTextFromStubOrPsi;
+import com.intellij.plugins.haxe.v2.buildtools.context.HaxePackageRemaps;
 import com.intellij.plugins.haxe.model.evaluator.HaxeEvaluationTaint;
 
 public abstract class HaxeImportableModel implements HaxeExposableModel {
@@ -56,7 +60,7 @@ public abstract class HaxeImportableModel implements HaxeExposableModel {
     boolean isUsing = this instanceof HaxeUsingModel; // TODO should probably  do thins in a different way
     FullyQualifiedInfo qualifiedInfo = getQualifiedInfo();
     List<HaxeModel> result;
-    result = HaxeProjectModel.fromElement(basePsi).resolve(qualifiedInfo, basePsi.getResolveScope());
+    result = HaxeProjectModel.resolveWrittenAt(basePsi, qualifiedInfo);
     if (result != null && !result.isEmpty()) {
       HaxeModel firstItem = result.getFirst();
         if (firstItem instanceof HaxeFileModel fileModel) {
@@ -73,11 +77,17 @@ public abstract class HaxeImportableModel implements HaxeExposableModel {
 
     return CachedValuesManager.getCachedValue(importableModel.getBasePsi(), () -> {
       Set<HaxeModel> exposedMembers = importableModel.getExposedMembersInternal();
-      PsiElement[] dependencies = new PsiElement[exposedMembers.size() + 1];
-      int i = 0;
-      dependencies[i++] = importableModel.getBasePsi();
+      Set<Object> dependencies = new LinkedHashSet<>();
+      dependencies.add(importableModel.getBasePsi());
+      dependencies.add(HaxePackageRemaps.getInstance(importableModel.getBasePsi().getProject()));
       for (HaxeModel xMember : exposedMembers) {
-        dependencies[i++] = xMember.getBasePsi();
+        PsiElement member = xMember.getBasePsi();
+        PsiFile file = member.getContainingFile();
+        dependencies.add(file != null ? file : member);
+      }
+      if (exposedMembers.isEmpty()) {
+        dependencies.add(PsiModificationTracker.MODIFICATION_COUNT);
+        dependencies.add(VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS);
       }
       //Sorting before returing as we have had some Non-idempotent computation exceptions that might be due to the item order
       // Note: these issues started after we started handling import.hx files per source root, so  there might be something
@@ -89,7 +99,7 @@ public abstract class HaxeImportableModel implements HaxeExposableModel {
               }))
               .toList();
 
-      return new CachedValueProvider.Result<>(list, (Object[]) dependencies);
+      return new CachedValueProvider.Result<>(list, dependencies.toArray());
     });
   }
 

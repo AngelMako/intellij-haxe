@@ -10,6 +10,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.FieldSource;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
@@ -102,6 +103,32 @@ public class HxmlFileParserTest {
   @DisplayName("debug flag defines debug")
   public void debugFlagDefinesDebug(String content, List<HaxeDefine> defines) {
     assertEquals(defines, HxmlFileParser.parse(content).defines());
+  }
+
+  @Test
+  @DisplayName("remap flags name the packages compiled as another one")
+  public void remapFlagsNameThePackagesCompiledAsAnotherOne() {
+    HaxeBuildFileInfo info = HxmlFileParser.parse("""
+      --remap flash:openfl
+      -js bin/app.js
+      --remap malformed
+      --remap old.pack:new.pack
+      --macro keep('a b')
+      """);
+
+    assertEquals(Map.of("flash", "openfl", "old.pack", "new.pack"), info.packageRemaps());
+    assertEquals(info.packageRemaps(), info.withTarget(HaxeTarget.HL, null).withLibraries(List.of()).packageRemaps());
+    assertEquals(List.of("keep('a b')"), info.withTarget(HaxeTarget.HL, null).withLibraries(List.of()).macros());
+  }
+
+  @Test
+  @DisplayName("defines among command line arguments are read in both spellings")
+  public void definesAmongCommandLineArgumentsAreReadInBothSpellings() {
+    List<String> arguments = List.of("-clean", "-Dattached", "-Dvalue=a=b", "-D", "split", "--define", "long=1", "--app-path=out", "-D");
+
+    List<HaxeDefine> expected = List.of(new HaxeDefine("attached", null), new HaxeDefine("value", "a=b"),
+                                        new HaxeDefine("split", null), new HaxeDefine("long", "1"));
+    assertEquals(expected, HxmlFileParser.definesAmong(arguments));
   }
 
   @Test

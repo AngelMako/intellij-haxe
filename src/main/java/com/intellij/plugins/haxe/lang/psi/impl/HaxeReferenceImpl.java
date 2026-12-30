@@ -31,6 +31,7 @@ import com.intellij.plugins.haxe.lang.psi.*;
 import com.intellij.plugins.haxe.model.*;
 import com.intellij.plugins.haxe.model.evaluator.HaxeCallExpressionEvaluatorCacheService;
 import com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluator;
+import com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluatorCacheService;
 import com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluatorContext;
 import com.intellij.plugins.haxe.model.evaluator.callexpression.HaxeCallExpressionContextContainer;
 import com.intellij.plugins.haxe.model.evaluator.callexpression.HaxeCallExpressionEvaluation;
@@ -311,7 +312,7 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
   @Override
   public HaxeResolveResult resolveHaxeClass() {
     if (log.isTraceEnabled()) log.trace(traceMsg("Begin resolving Haxe class:" + this.getText()));
-    HaxeResolveResult result = resolveHaxeClassInternal();
+    HaxeResolveResult result = HaxeExpressionEvaluatorCacheService.classOf(this, this::resolveHaxeClassInternal);
     if (log.isTraceEnabled()) log.trace(traceMsg("Finished resolving Haxe class " + this.getText() + " as " + result.debugDump()));
     return result;
   }
@@ -862,11 +863,10 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
         }
       }
 
-      // RestParameter can have a normal typeTag but the argument is treated as an array, so we have to wrap it in an array
       if (isType(resolve, HaxeRestParameter.class)) {
         HaxeTypeTag tag = ((HaxeParameter)resolve).getTypeTag();
         ResultHolder type = HaxeTypeResolver.getTypeFromTypeTag(tag, resolve);
-        return SpecificTypeReference.getStdClass(ARRAY, resolve, new ResultHolder[]{type}).asResolveResult();
+        return SpecificTypeReference.getRestArguments(type, resolve).asResolveResult();
       }
       if (isType(resolve, HaxeParameter.class)) {
         // check if  type parameters has multiple constraints and try to unify
@@ -960,6 +960,7 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
           List<HaxeExpression> expressionList = null;
           HaxeMethodModel methodModel = null;
           HaxeCallExpressionEvaluation validation = null;
+          boolean staticExtension = false;
 
         if (parent instanceof HaxeNewExpression newExpression && newExpression.getType() != null) {
           ResultHolder type = HaxeTypeResolver.getTypeFromType(newExpression.getType());
@@ -979,7 +980,12 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
               if (expressionListPsi != null) {
                 expressionList = expressionListPsi.getExpressionList();
                 methodModel = haxeMethod.getModel();
-                validation = HaxeCallExpressionEvaluatorCacheService.cachedHaxeCallExpressionEvaluation(haxeMethod, callExpression);
+                HaxeCallExpressionEvaluatorCacheService.HoleEvaluation evaluated =
+                  HaxeCallExpressionEvaluatorCacheService.cachedHoleEvaluation(haxeMethod, callExpression, expressionList.indexOf(literal));
+                if (evaluated != null) {
+                  validation = evaluated.evaluation();
+                  staticExtension = evaluated.staticExtension();
+                }
               }
             }
           }
@@ -990,7 +996,7 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
           ResultHolder callie = validation.getCallie();
           if(callie != null && callie.isUnknown()) return null;
 
-          int callExpressionIndex = expressionList.indexOf(literal);
+          int callExpressionIndex = expressionList.indexOf(literal) + (staticExtension ? 1 : 0);
           int parameterIndex = validation.getParameterForArgument(callExpressionIndex);
           ResultHolder type = validation.getParameterType(parameterIndex);
           if(type != null) {
@@ -1020,7 +1026,7 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
       return null;
   }
 
-  private static int findParameterIndex(@NotNull HaxeFunctionLiteral literal, @NotNull PsiElement parameter) {
+  public static int findParameterIndex(@NotNull HaxeFunctionLiteral literal, @NotNull PsiElement parameter) {
     HaxeParameterList parameterList = literal.getParameterList();
     if (parameterList != null) {
       return parameterList.getParameterList().indexOf(parameter);
@@ -1166,7 +1172,7 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
 
   private boolean missingImport(String fqn) {
     PsiFile containingFile = this.getContainingFile();
-    Collection<HaxeImportStatement> imports = PsiTreeUtil.findChildrenOfType(containingFile, HaxeImportStatement.class);
+    Collection<HaxeImportStatement> imports = HaxeAddImportHelper.liveImports(containingFile);
 
     Set<String> membersFqn = convertExposedMembersToFqn(imports);
 
@@ -1225,10 +1231,11 @@ abstract public class HaxeReferenceImpl extends HaxeStubBasedPsiElementBase<Haxe
         model -> {
           return model.getExposedMembers().stream().anyMatch(item -> elementFileModel.getQualifiedInfo().equals(item.getQualifiedInfo()));
         });
-      final boolean requiredToAddImport = !inSamePackage && (imports.isEmpty() || !exposedByImports);
+      final boolean visibleEverywhere = destinationPackage.isEmpty();
+      final boolean requiredToAddImport = !inSamePackage && !visibleEverywhere && (imports.isEmpty() || !exposedByImports);
 
       if (isInImportStatement) {
-        if (inSamePackage || destinationPackage.isEmpty() || exposedByImports) {
+        if (inSamePackage || visibleEverywhere || exposedByImports) {
           deleteImportStatement();
         }
         else {

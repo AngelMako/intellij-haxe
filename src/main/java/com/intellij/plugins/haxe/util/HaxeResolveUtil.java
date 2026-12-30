@@ -47,6 +47,9 @@ import com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluator;
 import com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluatorContext;
 import com.intellij.plugins.haxe.model.evaluator.HaxePatternMatchedType;
 import com.intellij.plugins.haxe.model.type.*;
+import com.intellij.plugins.haxe.v2.buildtools.classpaths.HaxeExternalClasspaths;
+import com.intellij.plugins.haxe.v2.buildtools.context.HaxePackageRemaps;
+import com.intellij.plugins.haxe.v2.buildtools.info.HaxeDefineContextService;
 import com.intellij.psi.*;
 import com.intellij.psi.impl.source.tree.LeafPsiElement;
 import com.intellij.psi.search.GlobalSearchScope;
@@ -62,6 +65,7 @@ import org.jetbrains.annotations.Nullable;
 import org.jspecify.annotations.NonNull;
 
 import java.util.*;
+import java.util.stream.Stream;
 
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceUtil.canBeQname;
 import static com.intellij.plugins.haxe.model.evaluator.HaxeExpressionEvaluator.evaluate;
@@ -174,12 +178,14 @@ public class HaxeResolveUtil {
     }
     final PsiManager psiManager = context.getManager();
     final GlobalSearchScope scope = getScopeForElement(context);
-    return findClassByQName(qName, psiManager, scope);
+    final String remappedName = HaxePackageRemaps.remap(qName, context);
+    final HaxeClass remapped = remappedName.equals(qName) ? null : findClassByQName(remappedName, psiManager, scope, context);
+    return remapped != null ? remapped : findClassByQName(qName, psiManager, scope, context);
   }
   @Nullable
   public static PsiElement findClassOrMemberByQName(final @Nullable String qName, final @Nullable PsiElement context) {
-    if (context == null) return null;
-    return findClassOrMemberByQName(qName, context.getProject());
+    if (context == null || qName == null) return null;
+    return findClassOrMemberByQName(qName, context.getManager(), GlobalSearchScope.allScope(context.getProject()), context);
   }
   @Nullable
   public static PsiElement findClassOrMemberByQName(final @Nullable String qName, Project project) {
@@ -206,14 +212,14 @@ public class HaxeResolveUtil {
    * root walk that answers while indexing.
    */
   @Nullable
-  private static HaxeClass selectVisibleCandidate(@NotNull String qName, @NotNull List<HaxeClass> candidates) {
+  private static HaxeClass selectVisibleCandidate(@NotNull String qName, @NotNull List<HaxeClass> candidates, @Nullable PsiElement context) {
     if (candidates.size() == 1) return candidates.getFirst();
 
     HaxeClass stdType = null;
     HaxeClass activeVariantMain = null;
     HaxeClass plainMain = null;
 
-    List<HaxeClass> ordered = inClasspathOrder(candidates);
+    List<HaxeClass> ordered = inClasspathOrder(candidates, context);
 
     for (HaxeClass candidate : ordered) {
       String moduleFileName = moduleFileNameOf(candidate);
@@ -256,9 +262,13 @@ public class HaxeResolveUtil {
    * type, sorts after the others and keeps its original relative order.
    */
   @NotNull
-  private static List<HaxeClass> inClasspathOrder(@NotNull List<HaxeClass> candidates) {
-    List<VirtualFile> classpaths = HaxeProjectModel.fromProject(candidates.getFirst().getProject()).getRoots().stream()
+  private static <T extends PsiElement> List<T> inClasspathOrder(@NotNull List<T> candidates, @Nullable PsiElement context) {
+    if (candidates.size() < 2) return candidates;
+    List<HaxeSourceRootModel> contextRoots = context == null ? List.of() : HaxeProjectModel.fromElement(context).getRoots();
+    List<HaxeSourceRootModel> projectRoots = HaxeProjectModel.fromProject(candidates.getFirst().getProject()).getRoots();
+    List<VirtualFile> classpaths = Stream.concat(contextRoots.stream(), projectRoots.stream())
       .map(root -> root.root)
+      .distinct()
       .toList();
     return candidates.stream()
       .sorted(Comparator.comparingInt(candidate -> classpathPosition(classpaths, candidate)))
@@ -275,7 +285,7 @@ public class HaxeResolveUtil {
    * relative to {@code lib}. The innermost classpath is therefore the one the
    * file belongs to, and its position is the one that counts.
    */
-  private static int classpathPosition(@NotNull List<VirtualFile> classpaths, @NotNull HaxeClass candidate) {
+  private static int classpathPosition(@NotNull List<VirtualFile> classpaths, @NotNull PsiElement candidate) {
     PsiFile file = candidate.getContainingFile();
     if (file == null) return Integer.MAX_VALUE;
     VirtualFile virtualFile = file.getViewProvider().getVirtualFile();
@@ -318,16 +328,25 @@ public class HaxeResolveUtil {
       return GlobalSearchScope.allScope(project);
     }
     final Module module = HaxeProjectModel.moduleOf(context);
-    return module != null ? GlobalSearchScope.moduleWithDependenciesAndLibrariesScope(module) : GlobalSearchScope.allScope(project);
+    if (module == null) return GlobalSearchScope.allScope(project);
+    GlobalSearchScope moduleScope = GlobalSearchScope.moduleWithDependenciesAndLibrariesScope(module);
+    VirtualFile file = HaxeDefineContextService.physicalFileOf(context.getContainingFile());
+    GlobalSearchScope additional = file == null ? null : HaxeExternalClasspaths.additionalScope(project, file);
+    return additional == null ? moduleScope : moduleScope.union(additional);
   }
 
   @Nullable
   public static HaxeClass findClassByQName(String qName, PsiManager psiManager, GlobalSearchScope scope) {
+    return findClassByQName(qName, psiManager, scope, null);
+  }
+
+  @Nullable
+  private static HaxeClass findClassByQName(String qName, PsiManager psiManager, GlobalSearchScope scope, @Nullable PsiElement context) {
     // avoid using indexes while indexing
     if (!DumbService.isDumb(scope.getProject())) {
       List<HaxeClass> results = HaxeFullyQualifiedClassNameUnifiedIndex.getByFqn(qName, psiManager.getProject(), scope);
       if (!results.isEmpty()) {
-        return selectVisibleCandidate(qName, results);
+        return selectVisibleCandidate(qName, results, context);
       }
     }
 
@@ -348,6 +367,11 @@ public class HaxeResolveUtil {
   }
   @Nullable
   public static PsiElement findClassOrMemberByQName(String qName, PsiManager psiManager, GlobalSearchScope scope) {
+    return findClassOrMemberByQName(qName, psiManager, scope, null);
+  }
+
+  @Nullable
+  private static PsiElement findClassOrMemberByQName(String qName, PsiManager psiManager, GlobalSearchScope scope, @Nullable PsiElement context) {
     final FullyQualifiedInfo qualifiedInfo = new FullyQualifiedInfo(qName);
 
     // avoid using indexes while indexing
@@ -355,12 +379,12 @@ public class HaxeResolveUtil {
       if (!qualifiedInfo.hasMemberName()) {
         List<HaxeClass> classList = HaxeFullyQualifiedClassNameUnifiedIndex.getByFqn(qName, psiManager.getProject(), scope);
         if (!classList.isEmpty()) {
-          return selectVisibleCandidate(qName, classList);
+          return selectVisibleCandidate(qName, classList, context);
         }
       } else {
         List<PsiElement> memberList = HaxeFullyQualifiedMemberNameUnifiedIndex.getByFqn(qName, psiManager.getProject(), scope);
         if (!memberList.isEmpty()) {
-          return memberList.getFirst();
+          return inClasspathOrder(memberList, context).getFirst();
         }
       }
     }
@@ -410,7 +434,7 @@ public class HaxeResolveUtil {
 
   private static boolean couldContributeTypeParameters(@Nullable PsiElement element) {
     if (null == element) return false;
-    if (element instanceof HaxeAnonymousType) return false; // Is also a HaxeClass.
+    if (element instanceof HaxeAnonymousType || element instanceof HaxeObjectLiteral || element instanceof HaxeTypeListPart) return false; // Is also a HaxeClass.
     if (element instanceof HaxeMethod && ((HaxeMethod)element).hasTypeParameters()) {
       return true;
     }
@@ -1103,9 +1127,27 @@ public class HaxeResolveUtil {
     //
     String name = getQNameFromImportStatement(element);
     PsiElement type = tryGetReferenceExpressionFromType(element);
+    if (isNameOfBrokenImport(type)) return null;
     HaxeClass result = name == null ? tryResolveClassByQNameWhenGetQNameFail(type) : findClassByQName(name, element.getContext());
     result = result != null ? result : findClassByQNameInSuperPackages(type);
     return result;
+  }
+
+  public static boolean isNameOfBrokenImport(@Nullable PsiElement type) {
+    if (type == null || !(type.getContainingFile() instanceof HaxeFile file)) return false;
+    String name = type.getText();
+    if (name.indexOf('.') != -1) return false;
+    boolean imported = false;
+    for (HaxeImportStatement statement : file.getImportStatements()) {
+      HaxeImportModel model = statement.getModel();
+      HaxeReferenceExpression reference = statement.getReferenceExpression();
+      if (reference == null) continue;
+      String importedName = model.hasAlias() ? model.getAliasName() : reference.getReferenceName();
+      if (!name.equals(importedName) || model.hasWildcard()) continue;
+      if (!model.getExposedMembers().isEmpty()) return false;
+      imported = true;
+    }
+    return imported && file.getModel().getClassModel(name) == null;
   }
 
   private static PsiElement tryGetReferenceExpressionFromType(@NotNull PsiElement element) {
@@ -1299,51 +1341,55 @@ public class HaxeResolveUtil {
 
   @NotNull
   public static List<PsiElement> searchInImports(HaxeFileModel file, String name) {
-    List<PsiElement> results = new ArrayList<>();
-    results.addAll(searchInSpecifiedImports(file, name));
-    results.addAll(searchInDirectoryImports(file, name));
-    return results;
+    ImportMatches own = ImportMatches.in(file, name);
+    Set<PsiElement> results = new LinkedHashSet<>(own.named);
+    List<PsiElement> fromPackageWildcards = new ArrayList<>(own.fromPackageWildcards);
+    walkDirectoryImports(file, importModel -> {
+      ImportMatches inherited = ImportMatches.in(importModel, name);
+      results.addAll(inherited.named);
+      fromPackageWildcards.addAll(inherited.fromPackageWildcards);
+      return inherited.named.isEmpty();
+    });
+    if (results.stream().noneMatch(ImportMatches::isType)) results.addAll(fromPackageWildcards);
+    return new ArrayList<>(results);
   }
 
-  @NotNull
-  public static List<PsiElement> searchInSpecifiedImports(HaxeFileModel file, String name) {
-    List<PsiElement> results = new ArrayList<>();
-    List<HaxeImportableModel> models = file.getOrderedImportAndUsingModels();
-    for (int i = models.size() - 1; i >= 0; i--) {
-      HaxeImportableModel model = models.get(i);
+  private record ImportMatches(@NotNull List<PsiElement> named, @NotNull List<PsiElement> fromPackageWildcards) {
 
-      if (model instanceof HaxeImportModel importModel) {
-        results.addAll(importModel.exposeAllByName(name));
-      } else {
-        PsiElement element = model.exposeByName(name);
-        if (element != null) {
-          results.add(element);
+    static ImportMatches in(@NotNull HaxeFileModel file, @NotNull String name) {
+      ImportMatches matches = new ImportMatches(new ArrayList<>(), new ArrayList<>());
+      for (HaxeImportableModel model : file.getOrderedImportAndUsingModels().reversed()) {
+        if (model instanceof HaxeImportModel importModel) {
+          (importModel.isPackageWildcard() ? matches.fromPackageWildcards : matches.named).addAll(importModel.exposeAllByName(name));
+        }
+        else {
+          PsiElement element = model.exposeByName(name);
+          if (element != null) matches.named.add(element);
         }
       }
+      return matches;
     }
+
+    static boolean isType(@NotNull PsiElement element) {
+      return element instanceof HaxeClass || element.getParent() instanceof HaxeClass;
+    }
+  }
+
+  public static List<PsiElement> searchInMacroImports(HaxeFileModel file, String name) {
+    List<PsiElement> results = new ArrayList<>(searchInMacroImportsOf(file, name));
+    walkDirectoryImports(file, importModel -> {
+      List<PsiElement> elements = searchInMacroImportsOf(importModel, name);
+      results.addAll(elements);
+      return elements.isEmpty();
+    });
     return results;
   }
 
-
-  /**
-   * Searches for import.hx files between the file's directory and the source root,
-   * examining each for matches.
-   *
-   * @param file The file that has import statements to match.
-   * @param name The name of the Type that we are searching for.
-   * @return List of PSI element for the Type, if found; empty list, otherwise.
-   */
-  @NotNull
-  private static List<PsiElement> searchInDirectoryImports(HaxeFileModel file, String name) {
+  private static List<PsiElement> searchInMacroImportsOf(HaxeFileModel file, String name) {
     List<PsiElement> results = new ArrayList<>();
-    walkDirectoryImports(file, (importModel) -> {
-      List<PsiElement> elements = searchInSpecifiedImports(importModel, name);
-      if (!elements.isEmpty()) {
-        results.addAll(elements);
-        return false;
-      }
-      return true;
-    });
+    for (HaxeImportModel importModel : HaxeMacroContextImports.of(file.getFile()).reversed()) {
+      results.addAll(importModel.exposeAllByName(name));
+    }
     return results;
   }
 
@@ -1421,6 +1467,9 @@ public class HaxeResolveUtil {
 
   @Nullable
   public static PsiElement searchInSamePackage(@NotNull HaxeFileModel file, @NotNull String name, boolean checkForEnumValues, boolean expectedEnumIsConstructor) {
+    final HaxeClass sibling = findModuleClassInPackageOf(file, name);
+    if (sibling != null) return sibling;
+
     final HaxePackageModel packageModel = file.getPackageModel();
     if (packageModel != null) {
       List<HaxeModel> exposedMembers = packageModel.getModulesMainClass();
@@ -1453,6 +1502,14 @@ public class HaxeResolveUtil {
       }
     }
     return null;
+  }
+
+  @Nullable
+  private static HaxeClass findModuleClassInPackageOf(@NotNull HaxeFileModel file, @NotNull String name) {
+    String packageName = file.getPackageName();
+    HaxeFileModel module = HaxeProjectModel.fromElement(file.getFile()).findModule(packageName == null ? "" : packageName, name);
+    HaxeClassModel mainClass = module == null ? null : module.getMainClassModel();
+    return mainClass == null || !name.equals(mainClass.getName()) ? null : mainClass.haxeClass;
   }
 
   private static @Nullable HaxeModel tryResolveTypeDefClass(HaxeClassModel classModel) {

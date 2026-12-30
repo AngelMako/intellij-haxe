@@ -229,6 +229,7 @@ public final class HaxeResolver implements ResolveCache.AbstractResolver<HaxeRef
     // NOTE: always Keep checkIsType  high up, it is used a lot (ex. when resolving type for HaxeType)
     // and moving it down the stack will only result in unnecessary overhead and potential recursion problems
     if (result == null) result = checkIsType(reference); //HaxeReferenceExpression
+    if (result == null) result = checkIsLocalVariable(reference);
     // the chain and enum-hint checks EVALUATE expressions, which is what
     // re-enters an in-progress resolve of this same reference - the
     // restricted (reentrant) pipeline skips them so tree-walk still answers
@@ -262,10 +263,12 @@ public final class HaxeResolver implements ResolveCache.AbstractResolver<HaxeRef
     HaxeFileModel fileModel = HaxeFileModel.fromElement(reference);
     // search same file first (avoids incorrect resolve of common named Classes and member with same name in local file)
     if (result == null)result =  searchInSameFile(reference, fileModel, isType);
+    if (result == null && isNameOfBrokenImport(reference)) return EMPTY_LIST;
     if (result == null) result = checkIsModuleName(reference, referenceText);
     if (result == null) result = checkIsClassName(reference, referenceText);
     if (result == null) result = checkCaptureVar(reference);
     if (result == null) result = checkSwitchOnEnum(reference);
+    if (result == null && !reentrant) result = checkComparedEnum(reference);
     if (result == null) result = checkIsFakeReference(reference, referenceText);
     // a type position never names an inherited member; the member walk would
     // resolve the enclosing class's supertypes, which are type positions
@@ -275,7 +278,9 @@ public final class HaxeResolver implements ResolveCache.AbstractResolver<HaxeRef
     if (result == null) result = checkIsForwardedName(reference);
     if (result == null) result = checkGlobalAlias(reference, referenceText);
     if (result == null) result = checkIsLocalModule(reference);
+    if (result == null) result = checkIsStdPrefix(reference, referenceText);
     if (result == null) result = checkIsMetadataSpecial(reference);
+    if (result == null && !reentrant) result = checkExpectedEnum(reference);
 
     if(result == null) {
       // check if this can be a switch extract variable,

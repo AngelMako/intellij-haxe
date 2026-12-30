@@ -27,6 +27,7 @@ import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.util.CachedValueProvider;
 import com.intellij.psi.util.CachedValuesManager;
 import com.intellij.psi.util.PsiTreeUtil;
+import com.intellij.util.ArrayUtil;
 import lombok.CustomLog;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -39,6 +40,7 @@ import static com.intellij.plugins.haxe.lang.lexer.HaxeTokenTypeSets.ONLY_COMMEN
 import static com.intellij.plugins.haxe.lang.lexer.HaxeTokenTypes.KUNTYPED;
 import static com.intellij.plugins.haxe.lang.psi.HaxeResolveChecks.buildExtractVarPath;
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl.getLiteralClassName;
+import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl.findParameterIndex;
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl.tryToFindTypeFromCallExpression;
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceUtil.isStaticExtension;
 import static com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceUtil.wrapTypeInClassOrEnum;
@@ -70,6 +72,25 @@ public class HaxeExpressionEvaluatorHandlers {
   }
 
 
+  private static boolean leavesExpression(@Nullable PsiElement branch) {
+    return jumpAtTheEndOf(branch) != null;
+  }
+
+  @Nullable
+  private static PsiElement jumpAtTheEndOf(@Nullable PsiElement branch) {
+    return switch (branch) {
+      case HaxeThrowStatement ignored -> branch;
+      case HaxeReturnStatement ignored -> branch;
+      case HaxeBreakStatement ignored -> branch;
+      case HaxeContinueStatement ignored -> branch;
+      case HaxeValueExpression ignored -> jumpAtTheEndOf(branch.getLastChild());
+      case HaxeParenthesizedExpression ignored -> jumpAtTheEndOf(ArrayUtil.getLastElement(branch.getChildren()));
+      case HaxeBlockStatement ignored -> jumpAtTheEndOf(ArrayUtil.getLastElement(branch.getChildren()));
+      case HaxeCatchStatement ignored -> jumpAtTheEndOf(ArrayUtil.getLastElement(branch.getChildren()));
+      case null, default -> null;
+    };
+  }
+
   static ResultHolder handleTernaryExpression(
     HaxeExpressionEvaluatorContext context,
     HaxeGenericResolver resolver,
@@ -77,6 +98,9 @@ public class HaxeExpressionEvaluatorHandlers {
     HaxeExpression[] list = ternaryExpression.getExpressionList().toArray(new HaxeExpression[0]);
     SpecificTypeReference type1 = handle(list[1], context, resolver).getType();
     SpecificTypeReference type2 = handle(list[2], context, resolver).getType();
+    if (leavesExpression(list[1]) != leavesExpression(list[2])) {
+      return (leavesExpression(list[1]) ? type2 : type1).createHolder();
+    }
     return HaxeTypeUnifier.unify(type1, type2, ternaryExpression, context.getScope().unificationRules)
       .createHolder();
   }
@@ -115,6 +139,7 @@ public class HaxeExpressionEvaluatorHandlers {
       if (right != null && right.isTypeParameter()) right = tryResolveTypeParameter(right, resolver);
 
       if(left == null || right == null) return createUnknown(expression);
+      if (expression instanceof HaxeCoalescingExpression && leavesExpression(rightExpression)) return left.createHolder();
 
       return HaxeOperatorResolver.getBinaryOperatorResult(expression, left, right, expression.getOperator(), context).createHolder();
     }
@@ -651,7 +676,7 @@ public class HaxeExpressionEvaluatorHandlers {
       return HaxeTypeResolver.getTypeFromTypeTag(typeTag, declaration).setImmutable(immutable);
     } else if (init != null) {
       if (init.getExpression() != null) {
-        ResultHolder result = handle(init.getExpression(), context, resolver);
+        ResultHolder result = handle(init.getExpression(), context, resolver.withoutAssignHint());
         if (isDynamicBecauseOfNullValueInit(result)) {
           HaxeComponentName element = declaration.getComponentName();
           final ResultHolder hint = result;
@@ -665,8 +690,6 @@ public class HaxeExpressionEvaluatorHandlers {
 
   static ResultHolder handleSpreadExpression(HaxeGenericResolver resolver, HaxeSpreadExpression spreadExpression) {
     HaxeExpression expression = spreadExpression.getExpression();
-    // we treat restParameters as arrays, so we need to "unwrap" the array to get the correct type.
-    // (currently restParameters and Arrays are the only types you can spread afaik. and only in method calls)
     if (expression instanceof HaxeReferenceExpression referenceExpression) {
       ResultHolder type = HaxeTypeResolver.getPsiElementType(referenceExpression, resolver);
       if (type.isClassType()) {
@@ -750,24 +773,28 @@ public class HaxeExpressionEvaluatorHandlers {
   }
 
   private static ResultHolder tryGetTypeFromAssignToType(HaxeFunctionLiteral functionLiteral, HaxeParameter parameter, HaxeGenericResolver resolver) {
-    if(functionLiteral.getParent() instanceof  HaxeAssignExpression assignExpression) {
-      HaxeExpression leftExpression = assignExpression.getLeftExpression();
-      if (leftExpression != null) {
-        ResultHolder handle = handle(leftExpression, new HaxeExpressionEvaluatorContext(parameter), resolver);
-        if (handle.isFunctionType()) {
-          SpecificFunctionReference functionType = handle.getFunctionType();
-          HaxeParameterList parameterList = functionLiteral.getParameterList();
-          if(parameterList != null && functionType != null) {
-            int index = parameterList.getParameterList().indexOf(parameter);
-            List<HaxeArgument> arguments = functionType.getArguments();
-            if(index != -1 && index < arguments.size()) {
-              return arguments.get(index).getType();
-            }
-          }
-        }
+    ResultHolder expected = null;
+    PsiElement parent = functionLiteral.getParent();
+    if (parent instanceof HaxeAssignExpression assignExpression && assignExpression.getLeftExpression() != null) {
+      expected = handle(assignExpression.getLeftExpression(), new HaxeExpressionEvaluatorContext(parameter), resolver);
+    }
+    else if (parent instanceof HaxeVarInit || parent instanceof HaxeReturnStatement) {
+      expected = findExpectedTypeForUnify(functionLiteral);
+    }
+    if (expected != null && functionTypeOf(expected) instanceof SpecificFunctionReference functionType) {
+      int index = findParameterIndex(functionLiteral, parameter);
+      List<HaxeArgument> arguments = functionType.getArguments();
+      if (index != -1 && index < arguments.size()) {
+        return arguments.get(index).getType();
       }
     }
     return null;
+  }
+
+  @NotNull
+  private static SpecificTypeReference functionTypeOf(@NotNull ResultHolder holder) {
+    SpecificHaxeClassReference classType = holder.getClassType();
+    return classType == null ? holder.getType() : classType.fullyResolveUnderlyingTypeUnwrapNullTypeReference();
   }
 
   static ResultHolder handleNewExpression(
@@ -993,7 +1020,7 @@ public class HaxeExpressionEvaluatorHandlers {
                 if (classType.isArray()) {
                   @NotNull ResultHolder[] specifics = classType.getSpecifics();
                   ResultHolder specific = specifics[0];
-                  if (specific.canAssign(handle)) return specific;
+                  if (HaxeExpressionUsageUtil.containsOnlyEnclosingTypeParameters(specific, forStatement) && specific.canAssign(handle)) return specific;
                 }
               }
             }
@@ -1116,6 +1143,10 @@ public class HaxeExpressionEvaluatorHandlers {
     if(context.getScope().unificationRules != UnificationRules.IGNORE_VOID) {
       // No 'else' clause means the if results in a Void type.
       if (null == tFalse) tFalse = SpecificHaxeClassReference.getVoid(ifStatement);
+    }
+    if (leavesExpression(eTrue) != leavesExpression(eFalse)) {
+      if (leavesExpression(eTrue)) tTrue = null;
+      else tFalse = null;
     }
     // TODO create rule use first on unknown
     return HaxeTypeUnifier.unify(tTrue, tFalse, ifStatement, context.getScope().unificationRules).createHolder();
@@ -1527,6 +1558,7 @@ public class HaxeExpressionEvaluatorHandlers {
     }
 
     ArrayList<SpecificTypeReference> references = new ArrayList<SpecificTypeReference>();
+    ArrayList<HaxeExpression> referencedExpressions = new ArrayList<>();
     ArrayList<Object> constants = new ArrayList<Object>();
     boolean allConstants = true;
 
@@ -1546,6 +1578,7 @@ public class HaxeExpressionEvaluatorHandlers {
         // if value is null we skip it and hope the rest contains the type or that the type can be resolved from usage later
         if(type.isDynamic() && type.getConstant() instanceof HaxeNull) continue;;
         references.add(type);
+        referencedExpressions.add(expression);
       }
     }
     // an attempt at suggesting what to unify  types into (useful for when typeTag is an anonymous structure as those would never be used in normal unify)
@@ -1568,6 +1601,11 @@ public class HaxeExpressionEvaluatorHandlers {
             return  typeTagType;
           }
         }
+      }
+    }
+    if (suggestedType != null) {
+      for (int i = 0; i < references.size(); i++) {
+        references.set(i, HaxeCallExpressionUtil.inferFromExpectedType(referencedExpressions.get(i), references.get(i), suggestedType));
       }
     }
     // empty expression with type tag (var x:Array<T> = []), no need to look for usage, use typetag
@@ -2054,7 +2092,7 @@ public class HaxeExpressionEvaluatorHandlers {
     }
 
     if (result == null && init != null) {
-      result = _handle(init, context, localResolver);
+      result = _handle(init, context, localResolver.withoutAssignHint());
       // if result is null here, we have most likely hit a recursion guard (we should at least expect an "unknown" type returned)
       // continuing after this point will probably cause incorrect results("find from usage" etc. can end up with completely different types)
       if(result == null) return null;
@@ -2153,7 +2191,8 @@ public class HaxeExpressionEvaluatorHandlers {
         context.addError(element, HaxeBundle.message("haxe.semantic.trying.to.change.an.immutable.value"));
       }
 
-      return rightResult;
+      boolean isOpen = rightResult.containsUnknownOrUnresolvedTypeParameters() && !leftResult.isUnknown();
+      return isOpen ? leftResult.tryUnwrapNullType() : rightResult;
     }
     return createUnknown(element);
   }
@@ -2207,7 +2246,7 @@ public class HaxeExpressionEvaluatorHandlers {
   static ResultHolder handleRestParameter(HaxeRestParameter restParameter) {
     HaxeTypeTag tag = restParameter.getTypeTag();
     ResultHolder type = HaxeTypeResolver.getTypeFromTypeTag(tag, restParameter);
-    return new ResultHolder(SpecificTypeReference.getStdClass(ARRAY, restParameter, new ResultHolder[]{type}));
+    return new ResultHolder(SpecificTypeReference.getRestArguments(type, restParameter));
   }
 
   static ResultHolder handleIdentifier(HaxeExpressionEvaluatorContext context, HaxeIdentifier identifier) {
@@ -2454,11 +2493,17 @@ public class HaxeExpressionEvaluatorHandlers {
     //  we should also iterate trough so we can pick up any return statements
     @NotNull PsiElement[] children = tryStatement.getChildren();
     List<ResultHolder> blockResults = new ArrayList<>();
+    List<ResultHolder> returnedResults = new ArrayList<>();
     for (PsiElement child : children) {
-      blockResults.add(handle(child, context, resolver));
+      ResultHolder blockResult = handle(child, context, resolver);
+      PsiElement jump = jumpAtTheEndOf(child);
+      if (jump == null) blockResults.add(blockResult);
+      if (jump instanceof HaxeReturnStatement) returnedResults.add(blockResult);
     }
+    List<ResultHolder> results = blockResults.isEmpty() ? returnedResults : blockResults;
+    if (results.isEmpty()) return createUnknown(tryStatement);
     UnificationRules rules = context.getScope().unificationRules;
-    return HaxeTypeUnifier.unifyHolders(blockResults, tryStatement, rules);
+    return HaxeTypeUnifier.unifyHolders(results, tryStatement, rules);
   }
   @NotNull
   static ResultHolder handleCatchStatement(HaxeExpressionEvaluatorContext context,

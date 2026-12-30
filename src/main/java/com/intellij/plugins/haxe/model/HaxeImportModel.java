@@ -55,6 +55,12 @@ public class HaxeImportModel extends HaxeImportableModel {
     return stub != null ? stub.hasWildcard() : getBasePsi().getWildcard() != null;
   }
 
+  public boolean isPackageWildcard() {
+    if (!hasWildcard()) return false;
+    FullyQualifiedInfo info = getQualifiedInfo();
+    return info != null && info.moduleName == null && info.className == null;
+  }
+
   @Nullable
   public String getAliasName() {
     HaxeImportStub stub = getStub();
@@ -80,12 +86,13 @@ public class HaxeImportModel extends HaxeImportableModel {
       if (qualifiedInfo.moduleName != null && qualifiedInfo.className == null) {
         qualifiedInfo = new FullyQualifiedInfo(qualifiedInfo.packageName, qualifiedInfo.moduleName, qualifiedInfo.moduleName, null);
       }
-      List<HaxeModel> items = HaxeProjectModel.fromElement(basePsi).resolve(qualifiedInfo, basePsi.getResolveScope());
+      List<HaxeModel> items = HaxeProjectModel.resolveWrittenAt(basePsi, qualifiedInfo);
       if (items != null && !items.isEmpty()) {
         result = items.stream()
           .filter(model -> model instanceof HaxeExposableModel)
           .flatMap(model -> ((HaxeExposableModel)model).getExposedMembers().stream())
           .collect(Collectors.toSet());
+        removeModulesWithMainClass(result);
       }
     } else {
       Set<HaxeModel> exposedMembers = super.getExposedMembersInternal();
@@ -118,9 +125,17 @@ public class HaxeImportModel extends HaxeImportableModel {
       }
     }
 
-    return exposeEnumValues((result));
+    return isPackageWildcard() ? result : exposeEnumValues((result));
   }
 
+
+  private static void removeModulesWithMainClass(@NotNull Set<HaxeModel> models) {
+    Set<String> classNames = models.stream()
+      .filter(model -> model instanceof HaxeClassModel)
+      .map(HaxeModel::getName)
+      .collect(Collectors.toSet());
+    models.removeIf(model -> model instanceof HaxeModuleModel && classNames.contains(model.getName()));
+  }
 
   @NotNull
   private Set<HaxeModel> exposeEnumValues(@NotNull Set<HaxeModel> enumModels) {

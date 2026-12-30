@@ -991,7 +991,8 @@ public class HaxeClassModel implements HaxeCommonMembersModel {
   public List<HaxeModel> getExposedMembers() {
     // TODO ClassModel concept should be reviewed. We need to separate logic of abstracts, regular classes, enums, etc. Right now this class a bunch of if-else conditions. It looks dirty.
     ArrayList<HaxeModel> out = new ArrayList<>();
-    if (isClass()) {
+    if (this instanceof HaxeAbstractEnumModel enumAbstract) out.addAll(enumAbstract.getValues());
+    if (isClass() || isAbstractType()) {
       PsiElement body = getBodyPsi();
       if (body != null) {
         List<? extends HaxeNamedComponent> children = PsiTreeUtil.getChildrenOfAnyType(body, HaxeFieldDeclaration.class, HaxeMethod.class);
@@ -1108,7 +1109,7 @@ public class HaxeClassModel implements HaxeCommonMembersModel {
         for (HaxeClassReferenceModel anInterface : interfaces) {
             HaxeClassModel haxeClassModel = anInterface.getHaxeClassModel();
             if (haxeClassModel != null) {
-                if (haxeClassModel.haxeClass == haxeClass) return true;
+                if (haxeClassModel.isSameClassAs(haxeClass)) return true;
                 if (haxeClassModel.inheritsFrom(haxeClass)) return true;
             }
         }
@@ -1116,12 +1117,18 @@ public class HaxeClassModel implements HaxeCommonMembersModel {
         for (HaxeClassReferenceModel extendingType : extendingTypes) {
             HaxeClassModel haxeClassModel = extendingType.getHaxeClassModel();
             if (haxeClassModel != null) {
-                if (haxeClassModel.haxeClass == haxeClass) return true;
+                if (haxeClassModel.isSameClassAs(haxeClass)) return true;
                 if (haxeClassModel.inheritsFrom(haxeClass)) return true;
             }
         }
         return false;
     }));
+  }
+
+  public boolean isSameClassAs(@NotNull HaxeClass other) {
+    if (haxeClass == other) return true;
+    String name = getName();
+    return name != null && name.equals(other.getName()) && haxeClass.getQualifiedName().equals(other.getQualifiedName());
   }
 
     public @Nullable HaxeModuleModel getModule() {

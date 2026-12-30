@@ -13,6 +13,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +53,10 @@ public final class HxmlFileParser {
 
   /** The define flag's two spellings; the flag's value is {@code name} or {@code name=value}. */
   public static final Set<String> DEFINE_FLAGS = Set.of("-D", "--define");
+  private static final String ATTACHED_DEFINE_FLAG = "-D";
+
+  private static final String REMAP_FLAG = "--remap";
+  private static final String MACRO_FLAG = "--macro";
 
   /** Haxe 5's {@code --custom-target name[=path]}: the name becomes the platform name. */
   public static final String CUSTOM_TARGET_FLAG = "--custom-target";
@@ -266,6 +271,13 @@ public final class HxmlFileParser {
       else if (DEBUG_FLAGS.contains(flag)) {
         accumulator.defines.add(DEBUG_DEFINE);
       }
+      else if (REMAP_FLAG.equals(flag) && value != null) {
+        String[] packages = value.split(":", 2);
+        if (packages.length == 2) accumulator.packageRemaps.put(packages[0].trim(), packages[1].trim());
+      }
+      else if (MACRO_FLAG.equals(flag) && value != null) {
+        accumulator.macros.add(value);
+      }
       else if (TARGET_FLAGS.containsKey(flag)) {
         if (accumulator.target == null) {
           accumulator.target = TARGET_FLAGS.get(flag);
@@ -306,6 +318,22 @@ public final class HxmlFileParser {
   private static HaxeDefine parseDefine(@NotNull String value) {
     String[] parts = value.split("=", 2);
     return new HaxeDefine(parts[0], parts.length > 1 ? parts[1] : null);
+  }
+
+  @NotNull
+  public static List<HaxeDefine> definesAmong(@NotNull List<String> arguments) {
+    List<HaxeDefine> defines = new ArrayList<>();
+    Iterator<String> remaining = arguments.iterator();
+    while (remaining.hasNext()) {
+      String argument = remaining.next();
+      if (DEFINE_FLAGS.contains(argument)) {
+        if (remaining.hasNext()) defines.add(parseDefine(remaining.next()));
+      }
+      else if (argument.startsWith(ATTACHED_DEFINE_FLAG)) {
+        defines.add(parseDefine(argument.substring(ATTACHED_DEFINE_FLAG.length())));
+      }
+    }
+    return defines;
   }
 
   /** A token naming another hxml - an include line or a command-line argument: a bare path with the hxml extension, never a flag. */
@@ -405,6 +433,8 @@ public final class HxmlFileParser {
     final List<HaxeDefine> defines = new ArrayList<>();
     final List<HaxeLibDependency> libraries = new ArrayList<>();
     final List<String> classpaths = new ArrayList<>();
+    final Map<String, String> packageRemaps = new LinkedHashMap<>();
+    final List<String> macros = new ArrayList<>();
 
     @Nullable HaxeTarget target;
     @Nullable String targetOutput;
@@ -421,7 +451,9 @@ public final class HxmlFileParser {
       return new HaxeBuildFileInfo(target, targetOutput,
                                    List.copyOf(defines),
                                    List.copyOf(libraries),
-                                   List.copyOf(classpaths));
+                                   List.copyOf(classpaths),
+                                   Map.copyOf(packageRemaps),
+                                   List.copyOf(macros));
     }
   }
 }

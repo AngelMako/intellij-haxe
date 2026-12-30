@@ -26,6 +26,7 @@ import com.intellij.plugins.haxe.model.HaxeGenericParamModel;
 import com.intellij.plugins.haxe.model.type.resolver.HaxeGenericResolverCastUtil;
 import com.intellij.plugins.haxe.model.type.resolver.ResolverEntry;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.util.PsiTreeUtil;
 import lombok.CustomLog;
 import lombok.Getter;
 import lombok.Setter;
@@ -294,7 +295,49 @@ public class HaxeGenericResolver {
     return reference.withTypes(argumentList, returnType);
   }
 
+  @NotNull
+  HaxeGenericResolver withTypesResolvedBy(@NotNull HaxeGenericResolver other) {
+    HaxeGenericResolver result = new HaxeGenericResolver();
+    result.assignHint = assignHint;
+    resolvers.forEach(entry -> result.resolvers.add(entry.resolvedBy(other)));
+    constraints.forEach(entry -> result.constraints.add(entry.resolvedBy(other)));
+    arguments.forEach(entry -> result.arguments.add(entry.resolvedBy(other)));
+    return result;
+  }
+
+  @NotNull
+  HaxeGenericResolver parametersVisibleAt(@Nullable PsiElement element) {
+    HaxeGenericResolver result = new HaxeGenericResolver();
+    for (ResolverEntry entry : resolvers) {
+      if (isDeclaredAround(entry, element)) result.resolvers.add(entry);
+    }
+    for (ResolverEntry entry : arguments) {
+      if (isDeclaredAround(entry, element)) result.arguments.add(entry);
+    }
+    return result;
+  }
+
+  private static boolean isDeclaredAround(@NotNull ResolverEntry entry, @Nullable PsiElement element) {
+    PsiElement owner = entry.typeParameter().getOwner();
+    return owner != null && element != null && PsiTreeUtil.isAncestor(owner, element, true);
+  }
+
+  void appendCacheKey(@NotNull StringBuilder out, @NotNull Set<SpecificTypeReference> walkPath) {
+    out.append('{');
+    for (List<ResolverEntry> entries : List.of(arguments, resolvers)) {
+      for (ResolverEntry entry : entries) {
+        out.append(entry.name()).append('=');
+        entry.type().appendCacheKey(out, walkPath);
+        out.append(',');
+      }
+      out.append(';');
+    }
+    out.append('}');
+  }
+
   private SpecificHaxeClassReference resolveParameterized(SpecificHaxeClassReference reference) {
+    if (reference instanceof SpecificHaxeAnonymousReference anonymous) return anonymous.resolvedWith(this);
+
       HaxeClassModel classModel = reference.getHaxeClassModel();
       boolean isGenericRest = classModel != null && classModel.isGenericBuild();
 
@@ -328,6 +371,10 @@ public class HaxeGenericResolver {
           }
       }
 
+    if (reference.isNullType() && resolvedSpecifics.size() == 1) {
+      SpecificHaxeClassReference nullable = resolvedSpecifics.getFirst().getClassType();
+      if (nullable != null && nullable.isNullType()) return nullable;
+    }
     return SpecificHaxeClassReference.withGenerics(reference.getHaxeClassReference(), resolvedSpecifics.toArray(new ResultHolder[0]));
   }
 
@@ -545,7 +592,7 @@ public class HaxeGenericResolver {
 
   /** The key evaluation caches use for this resolver's entries. */
   public String toCacheString() {
-    if (isEmpty()) return "EMPTY";
+    if (isEmpty() && assignHint == null) return "EMPTY";
     StringBuilder builder = new StringBuilder(128);
 
     builder.append("resolvers:[");
@@ -555,6 +602,11 @@ public class HaxeGenericResolver {
     builder.append("constraints:[");
     appendEntryKeys(builder, constraints);
     builder.append(']');
+
+    if (assignHint != null) {
+      builder.append(", expected:");
+      assignHint.getType().appendCacheKey(builder, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
 
     return builder.toString();
   }
@@ -614,6 +666,12 @@ public class HaxeGenericResolver {
       }
     }
     return resolver;
+  }
+
+  public @NotNull HaxeGenericResolver withoutDynamicArguments() {
+    HaxeGenericResolver copy = copy();
+    copy.arguments.removeIf(entry -> entry.type().isDynamic());
+    return copy;
   }
 
   public HaxeGenericResolver withoutAssignHint() {

@@ -583,7 +583,7 @@ private functionCommonBody ::= blockStatement ';'?
                              | whileStatement
                              | doWhileStatement
                              | switchStatement
-                             | expression ';'
+                             | expression <<semicolonUnlessPrecededByStatement>>
                              | ';'
 
 private lambdaBody ::= blockStatement
@@ -682,8 +682,10 @@ functionLiteral ::= keywordFunctionLiteral | arrowFunctionLiteral // TODO consid
 arrayLiteral ::= <<isInitializersAllowed>> '[' (expressionList ','?)? ']'
 {mixin="com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl" implements="com.intellij.plugins.haxe.lang.psi.HaxeReference"}
 
-mapLiteral ::=  <<isInitializersAllowed>> <<pushStateMapInitializerOrMacro>> '[' <<resetMapInitExpressionCounter>> (mapInitializerExpressionList | mapLoopInitializerExpression)  <<hasMapInitExpressions>> ']'
-{pin=6 mixin="com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl" implements="com.intellij.plugins.haxe.lang.psi.HaxeReference" hooks=[popMapInitOrMacroState]}
+mapLiteral ::=  <<isInitializersAllowed>> <<pushStateMapInitializerOrMacro>> '[' mapLiteralContent ']'
+{pin=4 mixin="com.intellij.plugins.haxe.lang.psi.impl.HaxeReferenceImpl" implements="com.intellij.plugins.haxe.lang.psi.HaxeReference" hooks=[popMapInitOrMacroState]}
+private mapLiteralContent ::= <<startMapInitExpressionCounter>> (mapInitializerExpressionList | mapLoopInitializerExpression) <<hasMapInitExpressions>>
+{hooks=[restoreMapInitExpressionCounter]}
 
 optionalMark ::= '?'
 // this order is important, if new is first then  the return value for `(Int->Void)->(String->Void)->Float` becomes `(String->Void)->Float` and not `Float` as its suppose to be
@@ -1103,7 +1105,7 @@ expression ::= assignExpression
 // content - chosen by the branch's tree context
 inactiveMemberList ::= classBodyPart* { extraRoot=true }
 inactiveStatementList ::= statementList? { extraRoot=true }
-inactiveModuleList ::= moduleBodyPart* { extraRoot=true }
+inactiveModuleList ::= (importStatement | usingStatement | moduleBodyPart)* { extraRoot=true }
 
 // normally this  expression would be private as it does not make much sense when traversing the psi tree
 // however grammarkit is not able to generate the parser correctly when using the  extra root / the Pratt algorithm
@@ -1139,7 +1141,7 @@ moduloExpression ::= expression moduloOperator expression                     { 
 // https://github.com/HaxeFoundation/haxe/issues/6224
 inExpression ::= expression inOperator expression                     { extends=binaryExpression }
 
-prefixExpression ::= (prefixOperator (valueExpression postfixExpression?))
+prefixExpression ::= (prefixOperator (prefixExpression | (valueExpression postfixExpression?)))
                    | (assignableOperator valueExpression)           { extends=unaryExpression }
 
 //"postfix" and "notSuffix" should be used only after value expressions
